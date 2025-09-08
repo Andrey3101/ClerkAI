@@ -1,0 +1,46 @@
+version: '3.8'
+
+services:
+  security-service:
+    build: .
+    ports:
+      - "8011:8011"
+    environment:
+      - DB_URL=postgresql://postgres:password@security-db:5432/security_db
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET=your-super-secret-jwt-key-change-in-production
+    depends_on:
+      - security-db
+      - redis
+    networks:
+      - security-network
+    restart: unless-stopped
+
+  security-db:
+    image: postgres:15
+    environment:
+      - POSTGRES_DB=security_db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+    volumes:
+      - security_data:/var/lib/postgresql/data
+    ports:
+      - "5436:5432"
+    networks:
+      - security-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6382:6379"
+    networks:
+      - security-network
+    restart: unless-stopped
+
+volumes:
+  security_data:
+
+networks:
+  security-network:
+    driver: bridge 

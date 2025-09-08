@@ -1,0 +1,177 @@
+version: '3.8'
+
+services:
+  # API Gateway
+  api-gateway:
+    build: ./api-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis-gateway:6379/0
+      - AUTH_SERVICE_URL=http://auth-service:8001
+      - AI_SERVICE_URL=http://ai-service:8002
+      - FINANCIAL_SERVICE_URL=http://financial-service:8004
+      - BUSINESS_SERVICE_URL=http://ai-business-assistant:8005
+      - NOTIFICATIONS_SERVICE_URL=http://smart-notifications:8006
+      - BANK_SERVICE_URL=http://bank-integration:8007
+      - DOCUMENTS_SERVICE_URL=http://documents-service:8008
+      - TASK_SERVICE_URL=http://task-service:8009
+    depends_on:
+      - redis-gateway
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # Enhanced Cache Service - УДАЛЕН
+
+  # Security Service - УДАЛЕН
+
+  # AI Analytics Service
+  ai-analytics:
+    build: ./ai-analytics
+    ports:
+      - "8012:8012"
+    environment:
+      - DB_URL=postgresql://ai_service:ai_password@postgres-main:5432/msb_platform
+      - REDIS_URL=redis://redis-ai:6379/0
+      - OPENAI_API_KEY=your-openai-api-key
+      - ANTHROPIC_API_KEY=your-anthropic-api-key
+    depends_on:
+      - postgres-main
+      - redis-ai
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # Voice Assistant Service
+  voice-assistant:
+    build: ./voice-assistant
+    ports:
+      - "8013:8013"
+    environment:
+      - DB_URL=postgresql://voice_service:voice_password@postgres-main:5432/msb_platform
+      - REDIS_URL=redis://redis-voice:6379/0
+      - OPENAI_API_KEY=your-openai-api-key
+    depends_on:
+      - postgres-main
+      - redis-voice
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # Real-time Analytics Service - УДАЛЕН (упрощение мониторинга)
+
+  # Единая база данных PostgreSQL с схемами
+  postgres-main:
+    image: postgres:15
+    environment:
+      - POSTGRES_DB=msb_platform
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_INITDB_ARGS=--encoding=UTF-8 --lc-collate=C --lc-ctype=C
+    volumes:
+      - postgres_main_data:/var/lib/postgresql/data
+      - ./database_consolidation.sql:/docker-entrypoint-initdb.d/01-init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d msb_platform"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # realtime-analytics-db - КОНСОЛИДИРОВАНА В postgres-main
+
+  # Redis instances
+  redis-gateway:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # redis-cache - УДАЛЕН
+  # redis-security - УДАЛЕН
+
+  redis-ai:
+    image: redis:7-alpine
+    ports:
+      - "6383:6379"
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  redis-voice:
+    image: redis:7-alpine
+    ports:
+      - "6384:6379"
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # redis-realtime - УДАЛЕН (упрощение мониторинга)
+
+  # Memcached
+  memcached:
+    image: memcached:1.6-alpine
+    ports:
+      - "11211:11211"
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # Apache Kafka - УДАЛЕН (упрощение мониторинга)
+  # zookeeper - УДАЛЕН (упрощение мониторинга)
+
+  # ClickHouse - УДАЛЕН (упрощение мониторинга)
+
+  # Prometheus для мониторинга
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+  # Grafana для визуализации
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - enhanced-network
+    restart: unless-stopped
+
+volumes:
+  # cache_data - УДАЛЕН
+  # security_data - УДАЛЕН
+  # ai_analytics_data - КОНСОЛИДИРОВАНА
+  # voice_assistant_data - КОНСОЛИДИРОВАНА
+  # realtime_analytics_data - КОНСОЛИДИРОВАНА
+  postgres_main_data:
+  # clickhouse_data - УДАЛЕН
+  prometheus_data:
+  grafana_data:
+
+networks:
+  enhanced-network:
+    driver: bridge 

@@ -1,0 +1,55 @@
+version: '3.8'
+
+services:
+  enhanced-cache:
+    build: .
+    ports:
+      - "8010:8010"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MEMCACHED_URL=memcached:11211
+      - DB_URL=postgresql://postgres:password@cache-db:5432/cache_db
+    depends_on:
+      - redis
+      - memcached
+      - cache-db
+    networks:
+      - cache-network
+    restart: unless-stopped
+
+  cache-db:
+    image: postgres:15
+    environment:
+      - POSTGRES_DB=cache_db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+    volumes:
+      - cache_data:/var/lib/postgresql/data
+    ports:
+      - "5435:5432"
+    networks:
+      - cache-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6381:6379"
+    networks:
+      - cache-network
+    restart: unless-stopped
+
+  memcached:
+    image: memcached:1.6-alpine
+    ports:
+      - "11211:11211"
+    networks:
+      - cache-network
+    restart: unless-stopped
+
+volumes:
+  cache_data:
+
+networks:
+  cache-network:
+    driver: bridge 

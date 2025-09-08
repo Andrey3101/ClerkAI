@@ -1,0 +1,59 @@
+version: '3.8'
+
+services:
+  financial-service:
+    build: .
+    ports:
+      - "8004:8004"
+    environment:
+      - DB_URL=postgresql://postgres:password@financial-db:5432/financial_db
+      - REDIS_URL=redis://redis:6379/0
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+    depends_on:
+      - financial-db
+      - redis
+      - rabbitmq
+    networks:
+      - financial-network
+    restart: unless-stopped
+
+  financial-db:
+    image: postgres:15
+    environment:
+      - POSTGRES_DB=financial_db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+    volumes:
+      - financial_data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    networks:
+      - financial-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6384:6379"
+    networks:
+      - financial-network
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      - RABBITMQ_DEFAULT_USER=guest
+      - RABBITMQ_DEFAULT_PASS=guest
+    ports:
+      - "5674:5672"
+      - "15674:15672"
+    networks:
+      - financial-network
+    restart: unless-stopped
+
+volumes:
+  financial_data:
+
+networks:
+  financial-network:
+    driver: bridge 
