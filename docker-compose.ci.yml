@@ -1,0 +1,53 @@
+# ClerkAI — надстройка для CI (.github/workflows/ci.yml), в проде не используется.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build --wait
+#
+# - frontend получает копию nginx.conf с ослабленным лимитом зоны auth (CI_NGINX_CONF):
+#   e2e-тест делает подряд больше входов/регистраций, чем допускает боевой лимит с одного IP.
+#   Боевой лимит проверяется отдельным шагом CI на штатной конфигурации.
+# - auth/task/documents/financial/notification публикуются на 127.0.0.1 для сценариев бота и
+#   проверки очистки данных в tests/e2e/e2e.py (внутренние эндпоинты /api/internal/* через шлюз закрыты).
+# - фоновые задачи (напоминания, синхронизация доходов) работают с короткими интервалами,
+#   а notification-service отправляет письма в локальный SMTP-приёмник mailsink.
+
+services:
+  frontend:
+    volumes:
+      - ${CI_NGINX_CONF:?Задайте CI_NGINX_CONF — путь к nginx.conf для CI}:/etc/nginx/conf.d/clerkai.conf:ro
+
+  auth-service:
+    ports:
+      - "127.0.0.1:8001:8001"
+
+  task-service:
+    ports:
+      - "127.0.0.1:8009:8009"
+    environment:
+      REMINDERS_INTERVAL_SEC: "5"
+
+  documents-service:
+    ports:
+      - "127.0.0.1:8003:8003"
+    environment:
+      REMINDERS_INTERVAL_SEC: "5"
+      INCOME_SYNC_INTERVAL_SEC: "5"
+      BACKGROUND_START_DELAY_SEC: "2"
+
+  notification-service:
+    ports:
+      - "127.0.0.1:8004:8004"
+    environment:
+      SMTP_HOST: mailsink
+      SMTP_PORT: "2525"
+      SMTP_TLS: "false"
+      SMTP_FROM: noreply@clerkai.local
+    depends_on:
+      mailsink: { condition: service_started }
+
+  mailsink:
+    image: python:3.12-slim
+    command: ["sh", "-c", "pip install -q aiosmtpd==1.4.6 && python -m aiosmtpd -n -l 0.0.0.0:2525"]
+
+  financial-service:
+    ports:
+      - "127.0.0.1:8005:8005"

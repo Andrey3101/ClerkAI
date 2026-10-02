@@ -274,3 +274,54 @@ Settings { email_enabled: bool, telegram_enabled: bool }
 ## 11. Переменные окружения (см. `.env.example`)
 
 Обязательные: `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, `SERVICE_TOKEN`. Остальные — опциональные интеграции (ИИ, SaluteSpeech, T-Bank, SMTP, Telegram, DaData).
+
+## 12. Сквозные бизнес-процессы (v2.1)
+
+### 12.1. Оплата документа → доход в финансах
+
+- В актах и счетах появляются поля ответа `paid_at: "YYYY-MM-DD" | null` и `income_synced: bool`. В запросе PUT можно передать `paid_at` (по умолчанию — сегодня по Москве при переводе в `paid`).
+- Когда документ переходит в статус `paid` (или у оплаченного документа меняются `paid_at`/позиции), documents-service вызывает financial-service:
+  `PUT /api/internal/finance/document-income` (X-Service-Token), тело
+  `{company_id, company_type, document_id, kind: "act"|"invoice", number, date: paid_at, amount: total, client_name, client_inn, payer_type: "individual"|"legal", created_by}`.
+  financial-service создаёт или обновляет одну операцию дохода с `external_id = "doc:<document_id>"`, `source = "document"`, `document_id`, категория «Оказание услуг» → `200 Transaction`.
+- Когда документ уходит из статуса `paid` или удаляется — `DELETE /api/internal/finance/document-income/{document_id}?company_id=<uuid>` → `204` (идемпотентно).
+- Если financial-service недоступен, документ всё равно сохраняется с `income_synced=false`; фоновая задача documents-service раз в 5 минут повторяет синхронизацию.
+- `payer_type`: клиент `individual` → `individual`, иначе `legal`.
+- В `Transaction` добавляются `source: "document"` и поле `document_id: uuid | null`.
+- Уточнения documents-service: `paid_at` принимается и в POST; у неоплаченного документа `paid_at` всегда `null` (переданное значение игнорируется). Повторная синхронизация — при изменении у оплаченного документа `total`, `paid_at`, номера или клиента. Документ с суммой 0 доход не создаёт. Документы, оплаченные до v2.1 (без `paid_at`), автоматически в финансы не выгружаются — только после явной передачи `paid_at`. `income_synced=true` у неоплаченного документа означает, что удаление дохода в financial-service не удалось и будет повторено фоновой задачей (`INCOME_SYNC_INTERVAL_SEC`, по умолчанию 300 с).
+- Уточнения financial-service: `amount` должен быть > 0 (иначе `422`); `client_inn` не проверяется по контрольной сумме (обрезается до 12 символов); описание операции — «Оплата по акту № …» / «Оплата по счёту № …». Повторный PUT обновляет сумму, дату, контрагента и `payer_type`, но сохраняет изменённые пользователем `category`, `npd_receipt` и собственное описание. `source: "document"` нельзя задать через публичный `POST /api/finance/transactions`.
+- Публичные `PUT /api/finance/transactions/{id}` для операции с `source: "document"` меняют только `category`, `description`, `npd_receipt` (повторная отправка прочих полей без изменений допустима); попытка изменить другое поле или `DELETE` → `409 {"detail":"Операция создана из документа — измените документ"}`.
+
+### 12.2. Отправка документа клиенту по e-mail
+
+- `POST /api/acts/{id}/send`, `POST /api/invoices/{id}/send`, тело `{to?: email, message?: str (≤ 2000)}` → `202 {sent_to}`. По умолчанию `to` — email клиента; нет адреса → `422`. PDF прикладывается вложением. Документ в статусе `draft` переводится в `sent`.
+- Доставку выполняет notification-service: `POST /api/internal/notifications/email` (X-Service-Token), тело `{to, subject, text, attachments?: [{filename, content_type, content_base64}]}` (`subject` ≤ 300, `text` ≤ 20000, `filename` ≤ 200; вложения ≤ 10 МБ суммарно, иначе `413`; некорректный base64 → `422`) → `202 {sent: true}`; письмо отправляется синхронно в рамках запроса; SMTP не настроен → `503 {"detail":"Отправка писем не настроена"}`; ошибка SMTP/сети → `502`. documents-service пробрасывает 503/502 пользователю с понятным текстом.
+- Ответы documents-service: нет адреса — `422 {"detail":"У клиента не указан email — укажите адрес получателя"}`, email клиента некорректен — `422` с аналогичным текстом; `503 {"detail":"Отправка писем не настроена администратором"}`; `502 {"detail":"Не удалось отправить письмо"}`. Тема — «Акт № N от ДД.ММ.ГГГГ» / «Счёт № N от ДД.ММ.ГГГГ», вложение `Акт_N.pdf` / `Счёт_N.pdf`.
+
+### 12.3. Напоминания
+
+- task-service (фоновая задача раз в час): важные даты — уведомление автору, когда до даты осталось не больше `remind_days_before` дней (для `birthday`/`holiday` — ежегодно по годовщине); не чаще одного раза на дату. В `ImportantDate` добавляется `created_by`.
+- documents-service (раз в час): просроченные счета (`due_date < сегодня`, статус `sent`) — уведомление автору счёта «Счёт № … просрочен», один раз на счёт.
+- financial-service: для `company_type = self_employed` при пересечении 80% (1 920 000 ₽) и 100% (2 400 000 ₽) годового лимита НПД по сумме доходов года — уведомление пользователю, создавшему операцию; один раз на компанию, год и порог.
+  Проверка выполняется после создания/изменения дохода (публичный API и бот, импорт выписки, `document-income`) по календарному году операции; если одна операция перешагнула оба порога — одно уведомление (о 100%), оба порога отмечаются. Уведомление: `type: "finance"`, `link: "/finance"`.
+
+### 12.4. Чеки НПД («Мой налог»)
+
+- У операций дохода появляется `npd_receipt: str | null` (номер чека из приложения «Мой налог», ≤ 64 символа); задаётся при создании/изменении операции. Для расхода непустой `npd_receipt` → `422`; пустая строка = `null`; при смене типа на `expense` чек сбрасывается.
+- `GET /api/finance/summary` дополнительно возвращает `incomes_without_receipt: int` — количество доходов за период без номера чека (имеет смысл для самозанятых; для остальных всегда 0).
+- Прямой интеграции с «Мой налог» нет: партнёрский API ФНС требует статуса партнёра.
+
+### 12.5. Удаление компании (152-ФЗ)
+
+- `DELETE /api/company` (owner) сначала вызывает очистку во всех сервисах, затем удаляет компанию и пользователей в auth:
+  `POST /api/internal/tasks/purge`, `POST /api/internal/documents/purge`, `POST /api/internal/finance/purge`, `POST /api/internal/notifications/purge` (X-Service-Token), тело `{company_id, user_ids: [uuid]}` → `200 {deleted: int}`.
+- Сервисы вызываются по очереди (tasks → documents → finance → notifications), таймаут 30 с; после очистки отзываются refresh-сессии пользователей компании.
+- Если хотя бы один сервис не ответил успехом (не 2xx или ошибка сети; следующие сервисы уже не вызываются) — `502 {"detail":"Не удалось удалить данные во всех сервисах, повторите попытку"}`, данные в auth не удаляются (повтор безопасен: очистка идемпотентна).
+
+### 12.6. Согласие на обработку персональных данных
+
+- `POST /api/auth/register` требует `pd_consent: true` (иначе `422`). Сохраняются `pd_consent_at` и `pd_consent_version` (env `PD_CONSENT_VERSION`, по умолчанию `2026-10`). `User` в ответах содержит `pd_consent_at: datetime | null`.
+
+### 12.7. Миграции схемы
+
+- Python-сервисы с БД (auth, documents, financial, notification) управляют схемой через Alembic (`alembic/`); при старте контейнера выполняется `alembic upgrade head`. Если таблицы уже созданы прежним `create_all`, а таблицы `alembic_version` нет — базовая ревизия помечается как применённая (`stamp`) и применяются последующие. task-service использует `AutoMigrate` (GORM добавляет новые колонки и индексы).

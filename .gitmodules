@@ -1,0 +1,24 @@
+[submodule "auth-service"]
+	path = auth-service
+	url = https://github.com/Andrey3101/auth-service.git
+[submodule "ai-service"]
+	path = ai-service
+	url = https://github.com/Andrey3101/ai-service.git
+[submodule "documents-service"]
+	path = documents-service
+	url = https://github.com/Andrey3101/documents-service.git
+[submodule "financial-service"]
+	path = financial-service
+	url = https://github.com/Andrey3101/financial-service.git
+[submodule "notification-service"]
+	path = notification-service
+	url = https://github.com/Andrey3101/notification-service.git
+[submodule "task-service"]
+	path = task-service
+	url = https://github.com/Andrey3101/task-service.git
+[submodule "frontend-service"]
+	path = frontend-service
+	url = https://github.com/Andrey3101/frontend-service.git
+[submodule "bot-service"]
+	path = bot-service
+	url = https://github.com/Andrey3101/bot-service.git

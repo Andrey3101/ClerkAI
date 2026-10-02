@@ -1,0 +1,59 @@
+# ClerkAI — продакшен-надстройка: HTTPS (Caddy + Let's Encrypt) и ежедневные резервные копии баз.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Нужно в .env: DOMAIN (A-запись → этот сервер), ACME_EMAIL; порты 80 и 443 открыты.
+# frontend наружу не публикуется — весь трафик идёт через caddy.
+# Требуется Docker Compose ≥ 2.24 (тег !reset).
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?Задайте DOMAIN в .env}
+      ACME_EMAIL: ${ACME_EMAIL:?Задайте ACME_EMAIL в .env}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # сертификаты и ключи ACME — не удалять
+      - caddy_config:/config
+    depends_on:
+      frontend: { condition: service_healthy }
+
+  frontend:
+    ports: !reset []
+
+  auth-service:
+    environment:
+      APP_URL: https://${DOMAIN:?Задайте DOMAIN в .env}
+      COOKIE_SECURE: "true"
+
+  notification-service:
+    environment:
+      APP_URL: https://${DOMAIN:?Задайте DOMAIN в .env}
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    entrypoint: ["bash", "/scripts/backup.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: clerkai
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}
+      BACKUP_DIR: /backups
+      BACKUP_INTERVAL_SEC: ${BACKUP_INTERVAL_SEC:-86400}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_DATABASES: auth_db tasks_db documents_db finance_db notifications_db
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      - ./backups:/backups
+    depends_on:
+      postgres: { condition: service_healthy }
+
+volumes:
+  caddy_data:
+  caddy_config:

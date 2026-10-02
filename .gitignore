@@ -25,3 +25,9 @@ task-service/task-service
 
 # Резервные копии
 _backup/
+
+# Резервные копии баз (docker-compose.prod.yml, сервис backup)
+/backups/
+# Временные файлы CI
+.ci/
+tests/e2e/mail/

@@ -8,6 +8,8 @@ SVC_TOKEN = os.environ.get("SERVICE_TOKEN", "e2e_service_token")
 AUTH_DIRECT = os.environ.get("AUTH_DIRECT", "http://127.0.0.1:8001")
 TASK_DIRECT = os.environ.get("TASK_DIRECT", "http://127.0.0.1:8009")
 FIN_DIRECT = os.environ.get("FIN_DIRECT", "http://127.0.0.1:8005")
+DOCS_DIRECT = os.environ.get("DOCS_DIRECT", "http://127.0.0.1:8003")
+NOTIF_DIRECT = os.environ.get("NOTIF_DIRECT", "http://127.0.0.1:8004")
 RESULTS = []
 
 def check(name):
@@ -48,15 +50,17 @@ def t_front():
 @check("auth: регистрация (самозанятый)")
 def t_register():
     d = expect(owner.c.post("/api/auth/register", json={"email": f"owner{uid}@example.com", "password": "Passw0rd!x", "full_name": "Иван Петров",
-        "company_name": "ИП Петров", "company_type": "self_employed", "phone": "+79991234567"}), 201)
+        "company_name": "ИП Петров", "company_type": "self_employed", "phone": "+79991234567", "pd_consent": True}), 201)
     owner.token = d["access_token"]; ctx["owner"] = d["user"]
-    assert d["user"]["role"] == "owner" and d["user"]["company"]["type"] == "self_employed"
+    assert d["user"]["role"] == "owner" and d["user"]["company"]["type"] == "self_employed" and d["user"]["pd_consent_at"]
     assert "refresh_token" in owner.c.cookies, "нет refresh-cookie"
 
 @check("auth: повторная регистрация → 409, неверный пароль → 401")
 def t_dup():
     expect(httpx.post(BASE + "/api/auth/register", json={"email": f"owner{uid}@example.com", "password": "Passw0rd!x", "full_name": "X",
-        "company_name": "X", "company_type": "ip"}), 409)
+        "company_name": "X", "company_type": "ip", "pd_consent": True}), 409)
+    r = httpx.post(BASE + "/api/auth/register", json={"email": f"nocons{uid}@example.com", "password": "Passw0rd!x", "full_name": "X", "company_name": "X", "company_type": "ip"})
+    assert r.status_code == 422 and "согласие" in r.text, r.text[:200]
     expect(httpx.post(BASE + "/api/auth/login", json={"email": f"owner{uid}@example.com", "password": "wrong-pass"}), 401)
 
 @check("auth: me, обновление профиля, refresh по cookie, logout")
@@ -81,7 +85,7 @@ def t_users():
 @check("изоляция компаний: вторая компания не видит чужие данные")
 def t_isolation():
     d = expect(owner2.c.post("/api/auth/register", json={"email": f"other{uid}@example.com", "password": "Passw0rd!z", "full_name": "Чужой",
-        "company_name": "ООО Чужие", "company_type": "ooo"}), 201); owner2.token = d["access_token"]
+        "company_name": "ООО Чужие", "company_type": "ooo", "pd_consent": True}), 201); owner2.token = d["access_token"]
     t = expect(owner.post("/api/tasks", json={"title": "Секретная задача"}), 201)
     expect(owner2.get(f"/api/tasks/{t['id']}"), 404)
     d = expect(owner2.get("/api/tasks"), 200); assert d["total"] == 0
@@ -174,8 +178,10 @@ def t_finance():
     assert s["income"] == 150000 and s["expense"] == 3500 and s["profit"] == 146500, s
     expect(owner.get("/api/finance/categories"), 200)
     e = expect(owner.get("/api/tax/estimate", params={"year": dt.date.today().year}), 200)
-    # НПД: 100000*4% + 50000*6% = 7000, вычет 1%*100000+2%*50000=2000 → 5000
-    assert e["regime"] == "npd" and e["tax"] == 5000, e
+    # НПД: 4% с физлиц + 6% с юрлиц минус вычет (1% и 2% соответственно); оплаченный акт тоже попадает в доходы
+    ind, leg = e["income_individuals"], e["income_legal"]
+    assert ind == 100000 and leg >= 50000, e
+    assert e["regime"] == "npd" and e["tax"] == round(ind * 0.03 + leg * 0.04), e
     c = expect(owner.get("/api/tax/calendar", params={"year": 2026}), 200); assert len(c["items"]) == 12
     e2 = expect(owner2.get("/api/tax/estimate"), 200); assert e2["regime"].startswith("usn"), e2
     expect(owner2.get(f"/api/finance/transactions/{t['id']}"), 404)
@@ -260,8 +266,103 @@ def t_delete_company():
     expect(owner2.delete("/api/company"), 204)
     expect(httpx.post(BASE + "/api/auth/login", json={"email": f"other{uid}@example.com", "password": "Passw0rd!z"}), 401)
 
+MAIL_DIR = os.environ.get("MAIL_DIR")
+
+def notifs(user, contains, timeout=20):
+    """Ждёт уведомление пользователя, заголовок которого содержит подстроку."""
+    end = time.time() + timeout
+    while time.time() < end:
+        d = expect(user.get("/api/notifications", params={"limit": 50}), 200)
+        hit = [n for n in d["items"] if contains in n["title"]]
+        if hit:
+            return hit[0]
+        time.sleep(1)
+    raise AssertionError(f"нет уведомления «{contains}» за {timeout} с")
+
+@check("v2.1 оплата акта → доход в финансах, защита операции, снятие оплаты")
+def t_paid_income():
+    cl = expect(owner.post("/api/clients", json={"name": "Иванов Иван", "type": "individual"}), 201)
+    a = expect(owner.post("/api/acts", json={"client_id": cl["id"], "items": [{"name": "Консультация", "quantity": 2, "unit": "час", "price": 4000}]}), 201)
+    a = expect(owner.put(f"/api/acts/{a['id']}", json={"status": "paid", "paid_at": "2026-10-01"}), 200)
+    assert a["paid_at"] == "2026-10-01" and a["income_synced"] is True, a
+    tx = [t for t in expect(owner.get("/api/finance/transactions", params={"limit": 100}), 200)["items"] if t.get("document_id") == a["id"]]
+    assert len(tx) == 1 and tx[0]["amount"] == 8000 and tx[0]["source"] == "document" and tx[0]["payer_type"] == "individual" and tx[0]["date"] == "2026-10-01", tx
+    expect(owner.put(f"/api/acts/{a['id']}", json={"items": [{"name": "Консультация", "quantity": 3, "unit": "час", "price": 4000}]}), 200)
+    t = expect(owner.get(f"/api/finance/transactions/{tx[0]['id']}"), 200); assert t["amount"] == 12000, t
+    expect(owner.put(f"/api/finance/transactions/{t['id']}", json={"amount": 1}), 409)
+    expect(owner.delete(f"/api/finance/transactions/{t['id']}"), 409)
+    t = expect(owner.put(f"/api/finance/transactions/{t['id']}", json={"npd_receipt": "20abc1234"}), 200); assert t["npd_receipt"] == "20abc1234"
+    a = expect(owner.put(f"/api/acts/{a['id']}", json={"status": "signed"}), 200); assert a["paid_at"] is None
+    expect(owner.get(f"/api/finance/transactions/{t['id']}"), 404)
+    ctx["paid_act"] = a
+
+@check("v2.1 чеки НПД: валидация и счётчик доходов без чека")
+def t_receipts():
+    today = dt.date.today().isoformat()
+    expect(owner.post("/api/finance/transactions", json={"type": "expense", "amount": 100, "date": today, "npd_receipt": "x"}), 422)
+    expect(owner.post("/api/finance/transactions", json={"type": "income", "amount": 1000, "date": today, "npd_receipt": "201abc"}), 201)
+    s = expect(owner.get("/api/finance/summary", params={"date_from": today, "date_to": today}), 200)
+    assert s["incomes_without_receipt"] >= 1, s
+    s2 = expect(owner2.get("/api/finance/summary"), 200); assert s2["incomes_without_receipt"] == 0, s2
+
+@check("v2.1 лимит НПД: уведомление о 80% годового лимита")
+def t_npd_limit():
+    expect(owner.post("/api/finance/transactions", json={"type": "income", "amount": 2000000, "date": "2026-06-15", "payer_type": "legal"}), 201)
+    n = notifs(owner, "лимит"); assert n["type"] == "finance", n
+
+@check("v2.1 отправка акта клиенту по e-mail (PDF во вложении)")
+def t_send():
+    cl = expect(owner.post("/api/clients", json={"name": "ООО Без почты", "type": "company"}), 201)
+    a = expect(owner.post("/api/acts", json={"client_id": cl["id"], "items": [{"name": "Работа", "quantity": 1, "unit": "усл", "price": 1000}], "seller_name": "ИП Петров"}), 201)
+    expect(owner.post(f"/api/acts/{a['id']}/send", json={}), 422)
+    r = owner.post(f"/api/acts/{a['id']}/send", json={"to": "client@example.com", "message": "Добрый день! Акт во вложении."})
+    if r.status_code == 503 and os.environ.get("E2E_REQUIRE_SMTP") != "1":
+        print("   пропуск: SMTP не настроен (503)"); return
+    r = expect(r, 202)
+    assert r["sent_to"] == "client@example.com"
+    assert expect(owner.get(f"/api/acts/{a['id']}"), 200)["status"] == "sent"
+    if MAIL_DIR:
+        import email, glob
+        from email import policy
+        files = sorted(glob.glob(os.path.join(MAIL_DIR, "*.eml"))); assert files, "письмо не дошло до SMTP"
+        msg = email.message_from_bytes(open(files[-1], "rb").read(), policy=policy.default)
+        att = [p for p in msg.iter_attachments()]
+        assert msg["To"] == "client@example.com" and "Акт" in msg["Subject"] and att and att[0].get_content()[:4] == b"%PDF", (msg["Subject"], [p.get_filename() for p in att])
+        print("   письмо:", msg["Subject"], "| вложение:", att[0].get_filename())
+
+@check("v2.1 просроченный счёт → уведомление автору")
+def t_overdue():
+    cl = expect(owner.post("/api/clients", json={"name": "ООО Должник", "type": "company"}), 201)
+    yday = (dt.date.today() - dt.timedelta(days=2)).isoformat()
+    inv = expect(owner.post("/api/invoices", json={"client_id": cl["id"], "items": [{"name": "Услуги", "quantity": 1, "unit": "усл", "price": 5000}], "status": "sent", "due_date": yday}), 201)
+    n = notifs(owner, "просрочен"); assert inv["number"] in n["title"], n
+
+@check("v2.1 напоминание о важной дате (ежегодный день рождения)")
+def t_date_reminder():
+    tomorrow = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)).date() + dt.timedelta(days=1)  # «сегодня» по Москве, как в сервисе
+    d = expect(owner.post("/api/important-dates", json={"title": "ДР бухгалтера", "date": tomorrow.replace(year=tomorrow.year - 30).isoformat(), "type": "birthday", "remind_days_before": 3}), 201)
+    assert d["created_by"] == ctx["owner"]["id"]
+    n = notifs(owner, "ДР бухгалтера", timeout=50); assert "через 1" in n["message"], n
+
+@check("v2.1 удаление компании очищает данные во всех сервисах")
+def t_purge_all():
+    expect(owner2.post("/api/tasks", json={"title": "Задача чужой компании"}), 201)
+    c2 = expect(owner2.post("/api/clients", json={"name": "Клиент 2", "type": "company"}), 201)
+    expect(owner2.post("/api/acts", json={"client_id": c2["id"], "items": [{"name": "X", "quantity": 1, "unit": "шт", "price": 10}]}), 201)
+    expect(owner2.post("/api/finance/transactions", json={"type": "income", "amount": 10, "date": "2026-10-01"}), 201)
+    company_id = expect(owner2.get("/api/auth/me"), 200)["company"]["id"]
+    expect(owner2.delete("/api/company"), 204)
+    h = {"X-Service-Token": SVC_TOKEN}
+    for url in (f"{TASK_DIRECT}/api/internal/tasks/purge", f"{DOCS_DIRECT}/api/internal/documents/purge", f"{FIN_DIRECT}/api/internal/finance/purge", f"{NOTIF_DIRECT}/api/internal/notifications/purge"):
+        try:
+            r = httpx.post(url, json={"company_id": company_id, "user_ids": []}, headers=h, timeout=10)
+        except httpx.HTTPError:
+            print("   пропуск прямой проверки", url); continue
+        assert r.status_code == 200 and r.json()["deleted"] == 0, (url, r.status_code, r.text)
+    expect(httpx.post(BASE + "/api/auth/login", json={"email": f"other{uid}@example.com", "password": "Passw0rd!z"}), 401)
+
 for fn in [t_front, t_register, t_dup, t_me, t_users, t_isolation, t_tasks, t_comments_time, t_tasks_bulk, t_meetings, t_docs, t_inventory,
-           t_finance, t_bank, t_reports, t_notifications, t_ai, t_sub, t_bot, t_delete_company]:
+           t_finance, t_bank, t_reports, t_notifications, t_ai, t_sub, t_bot, t_paid_income, t_receipts, t_npd_limit, t_send, t_overdue, t_date_reminder, t_purge_all]:
     fn()
 print("\n================ ИТОГ ================")
 for name, ok, err in RESULTS:

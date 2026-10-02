@@ -1,0 +1,24 @@
+# ClerkAI — TLS-терминатор для продакшена (docker-compose.prod.yml).
+# Caddy сам выпускает и продлевает сертификат Let's Encrypt для {$DOMAIN}
+# (нужны A/AAAA-запись домена на сервер и открытые порты 80 и 443),
+# перенаправляет HTTP → HTTPS и проксирует всё в frontend (nginx: SPA + шлюз /api).
+# Сертификаты и ключи ACME хранятся в томе caddy_data — не удаляйте его.
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode gzip
+
+	header {
+		# 1 год. includeSubDomains/preload не включены намеренно: добавляйте, только если
+		# все поддомены тоже работают по HTTPS.
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# X-Forwarded-For/-Proto/-Host выставляются автоматически; nginx берёт из них
+	# реальный IP клиента (лимиты запросов) и схему (X-Forwarded-Proto для сервисов).
+	reverse_proxy frontend:80
+}
