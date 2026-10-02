@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -34,6 +35,7 @@ from app.services.bank_parsers import (
     make_external_id,
     parse_statement,
 )
+from app.services.npd_alerts import check_npd_limit
 
 router = APIRouter(prefix="/api/bank", tags=["bank"])
 logger = logging.getLogger(__name__)
@@ -177,6 +179,7 @@ def _limit_errors(errors: list[str]) -> list[str]:
 @router.post("/accounts/{account_id}/import", response_model=ImportResult)
 async def import_statement(
     account_id: uuid.UUID,
+    background: BackgroundTasks,
     file: UploadFile = File(...),
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -204,6 +207,7 @@ async def import_statement(
 
     imported = 0
     skipped = parsed.skipped
+    income_years: set[int] = set()
     for external_id, op in candidates:
         if external_id in known:
             skipped += 1
@@ -227,6 +231,8 @@ async def import_statement(
             )
         )
         imported += 1
+        if op.type == "income":
+            income_years.add(op.date.year)
 
     account.last_import_at = dt.datetime.now(dt.timezone.utc)
     if parsed.closing_balance is not None:
@@ -244,4 +250,13 @@ async def import_statement(
         "Импорт выписки: компания %s, счёт %s, формат %s, загружено %d, пропущено %d, ошибок %d",
         user.company_id, account.id, parsed.format, imported, skipped, len(parsed.errors),
     )
+    if income_years:
+        await check_npd_limit(
+            db,
+            background,
+            company_id=user.company_id,
+            company_type=user.company_type,
+            years=income_years,
+            notify_user_id=user.id,
+        )
     return ImportResult(imported=imported, skipped=skipped, errors=_limit_errors(parsed.errors))

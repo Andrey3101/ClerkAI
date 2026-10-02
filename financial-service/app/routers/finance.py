@@ -3,7 +3,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from sqlalchemy import case, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,7 @@ from app.models import Transaction
 from app.schemas import (
     CategoriesOut,
     CategoryAmount,
+    NPD_RECEIPT_EXPENSE_ERROR,
     MonthAmount,
     Page,
     SummaryOut,
@@ -22,11 +23,16 @@ from app.schemas import (
     TransactionUpdate,
 )
 from app.security import CurrentUser, get_current_user
+from app.services.document_income import DOCUMENT_SOURCE, document_locked_fields
+from app.services.npd_alerts import SELF_EMPLOYED, check_npd_limit
 from app.utils import money, today_msk
 
 router = APIRouter(prefix="/api/finance", tags=["finance"])
 
 NOT_NULL_FIELDS = ("type", "amount", "date", "category", "description")
+DOCUMENT_LOCKED = "Операция создана из документа — измените документ"
+# Изменение этих полей может изменить сумму доходов года (лимит НПД).
+LIMIT_FIELDS = frozenset({"type", "amount", "date"})
 
 
 def _like_pattern(text: str) -> str:
@@ -102,6 +108,7 @@ async def list_transactions(
 @router.post("/transactions", response_model=TransactionOut, status_code=status.HTTP_201_CREATED)
 async def create_transaction(
     body: TransactionCreate,
+    background: BackgroundTasks,
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Transaction:
@@ -118,11 +125,21 @@ async def create_transaction(
         client_id=body.client_id,
         source=body.source,
         payer_type=body.payer_type if body.type == "income" else None,
+        npd_receipt=body.npd_receipt if body.type == "income" else None,
         created_by=user.id,
     )
     db.add(tx)
     await db.commit()
     await db.refresh(tx)
+    if tx.type == "income":
+        await check_npd_limit(
+            db,
+            background,
+            company_id=user.company_id,
+            company_type=user.company_type,
+            years=[tx.date.year],
+            notify_user_id=tx.created_by,
+        )
     return tx
 
 
@@ -139,6 +156,7 @@ async def get_transaction(
 async def update_transaction(
     transaction_id: uuid.UUID,
     body: TransactionUpdate,
+    background: BackgroundTasks,
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Transaction:
@@ -147,18 +165,35 @@ async def update_transaction(
     for name in NOT_NULL_FIELDS:
         if name in changes and changes[name] is None:
             raise HTTPException(status_code=422, detail=f"Поле {name} не может быть пустым")
+    new_type = changes.get("type", tx.type)
+    if new_type != "income" and changes.get("npd_receipt") is not None:
+        raise HTTPException(status_code=422, detail=NPD_RECEIPT_EXPENSE_ERROR)
     if "category" in changes:
-        changes["category"] = changes["category"].strip() or DEFAULT_CATEGORY[changes.get("type", tx.type)]
+        changes["category"] = changes["category"].strip() or DEFAULT_CATEGORY[new_type]
     if "description" in changes:
         changes["description"] = changes["description"].strip()
     if "counterparty" in changes:
         changes["counterparty"] = (changes["counterparty"] or "").strip() or None
+    if tx.source == DOCUMENT_SOURCE:
+        current = {name: getattr(tx, name) for name in changes}
+        if document_locked_fields(current, changes):
+            raise HTTPException(status_code=409, detail=DOCUMENT_LOCKED)
     for name, value in changes.items():
         setattr(tx, name, value)
     if tx.type != "income":
         tx.payer_type = None
+        tx.npd_receipt = None
     await db.commit()
     await db.refresh(tx)
+    if tx.type == "income" and LIMIT_FIELDS.intersection(changes):
+        await check_npd_limit(
+            db,
+            background,
+            company_id=user.company_id,
+            company_type=user.company_type,
+            years=[tx.date.year],
+            notify_user_id=tx.created_by,
+        )
     return tx
 
 
@@ -169,6 +204,8 @@ async def delete_transaction(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     tx = await _get_transaction(db, user, transaction_id)
+    if tx.source == DOCUMENT_SOURCE:
+        raise HTTPException(status_code=409, detail=DOCUMENT_LOCKED)
     await db.delete(tx)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -229,12 +266,24 @@ async def summary(
         )
     ]
 
+    incomes_without_receipt = 0
+    if user.company_type == SELF_EMPLOYED:
+        incomes_without_receipt = (
+            await db.scalar(
+                select(func.count())
+                .select_from(Transaction)
+                .where(*conds, Transaction.type == "income", Transaction.npd_receipt.is_(None))
+            )
+            or 0
+        )
+
     return SummaryOut(
         income=money(income),
         expense=money(expense),
         profit=money(income - expense),
         by_category=by_category,
         by_month=by_month,
+        incomes_without_receipt=incomes_without_receipt,
     )
 
 

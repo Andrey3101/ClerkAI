@@ -4,10 +4,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app import models  # noqa: F401  — регистрирует таблицы в Base.metadata
 from app.config import get_settings
-from app.db import Base, engine
-from app.routers import bank, contractors, finance, tax
+from app.db import engine
+from app.routers import bank, contractors, finance, internal, tax
 
 settings = get_settings()
 logging.basicConfig(
@@ -19,8 +18,7 @@ logger = logging.getLogger("financial-service")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # Схема БД управляется Alembic: миграции применяются до старта (`python -m app.migrate`).
     if not settings.dadata_api_key:
         logger.warning("DADATA_API_KEY не задан: /api/contractors/check будет отвечать 503")
     logger.info("financial-service запущен")
@@ -28,11 +26,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await engine.dispose()
 
 
-app = FastAPI(title="ClerkAI financial-service", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="ClerkAI financial-service", version="2.1.0", lifespan=lifespan)
 app.include_router(finance.router)
 app.include_router(tax.router)
 app.include_router(bank.router)
 app.include_router(contractors.router)
+app.include_router(internal.router)
 
 
 @app.get("/health", include_in_schema=False)

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     jwt_issuer: str = "clerkai-auth"
     service_token: str = Field(..., alias="SERVICE_TOKEN")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
+    notification_service_url: str = Field("http://notification-service:8004", alias="NOTIFICATION_SERVICE_URL")
 
     # DaData (опционально). Для findById/party достаточно API-ключа;
     # секрет нужен только для API стандартизации и здесь не используется.

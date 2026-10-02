@@ -3,15 +3,17 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from app.services.inn import inn_error
 
 T = TypeVar("T")
 
 TransactionType = Literal["income", "expense"]
+TransactionSource = Literal["manual", "bank_import", "bot", "document"]
 PayerType = Literal["individual", "legal"]
 MAX_AMOUNT = Decimal("999999999999.99")
+NPD_RECEIPT_EXPENSE_ERROR = "Номер чека НПД указывается только для доходов"
 
 
 def _to_money_float(value: Any) -> Any:
@@ -44,8 +46,19 @@ def _check_inn(value: str | None) -> str | None:
     return value
 
 
+def _clean_receipt(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if "\x00" in value:
+        raise ValueError("Недопустимые символы в номере чека")
+    return value or None
+
+
 Amount = Annotated[Decimal, Field(gt=0), AfterValidator(_quantize_amount)]
 Inn = Annotated[str | None, AfterValidator(_check_inn)]
+# Номер чека «Мой налог» (≤ 64 символов); пустая строка — «чека нет».
+NpdReceipt = Annotated[str | None, Field(max_length=64), AfterValidator(_clean_receipt)]
 MoneyOut = Annotated[float, BeforeValidator(_to_money_float)]
 OptMoneyOut = Annotated[float | None, BeforeValidator(_to_money_float)]
 
@@ -71,6 +84,13 @@ class TransactionCreate(BaseModel):
     client_id: uuid.UUID | None = None
     source: Literal["manual", "bot"] = "manual"
     payer_type: PayerType | None = None
+    npd_receipt: NpdReceipt = None
+
+    @model_validator(mode="after")
+    def _receipt_only_for_income(self) -> "TransactionCreate":
+        if self.type == "expense" and self.npd_receipt is not None:
+            raise ValueError(NPD_RECEIPT_EXPENSE_ERROR)
+        return self
 
 
 class TransactionUpdate(BaseModel):
@@ -83,6 +103,14 @@ class TransactionUpdate(BaseModel):
     counterparty_inn: Inn = None
     client_id: uuid.UUID | None = None
     payer_type: PayerType | None = None
+    npd_receipt: NpdReceipt = None
+
+    @model_validator(mode="after")
+    def _receipt_only_for_income(self) -> "TransactionUpdate":
+        # Если type не передан, проверка по текущему типу операции — в роутере.
+        if self.type == "expense" and self.npd_receipt is not None:
+            raise ValueError(NPD_RECEIPT_EXPENSE_ERROR)
+        return self
 
 
 class TransactionOut(BaseModel):
@@ -97,11 +125,41 @@ class TransactionOut(BaseModel):
     counterparty: str | None
     counterparty_inn: str | None
     client_id: uuid.UUID | None
-    source: str
+    source: TransactionSource
     bank_account_id: uuid.UUID | None
     payer_type: str | None
+    document_id: uuid.UUID | None
+    npd_receipt: str | None
     created_by: uuid.UUID
     created_at: dt.datetime
+
+
+# ---------------------------------------------------------------- внутренние (сервис → сервис)
+
+
+class DocumentIncomeIn(BaseModel):
+    """PUT /api/internal/finance/document-income (API.md, 12.1)."""
+
+    company_id: uuid.UUID
+    company_type: str = Field("", max_length=32)
+    document_id: uuid.UUID
+    kind: Literal["act", "invoice"]
+    number: str | None = None
+    date: dt.date
+    amount: Amount
+    client_name: str | None = None
+    client_inn: str | None = None
+    payer_type: PayerType | None = None
+    created_by: uuid.UUID
+
+
+class PurgeIn(BaseModel):
+    company_id: uuid.UUID
+    user_ids: list[uuid.UUID] = Field(default_factory=list)
+
+
+class PurgeOut(BaseModel):
+    deleted: int
 
 
 # ---------------------------------------------------------------- сводка
@@ -125,6 +183,7 @@ class SummaryOut(BaseModel):
     profit: float
     by_category: list[CategoryAmount]
     by_month: list[MonthAmount]
+    incomes_without_receipt: int = 0
 
 
 class CategoriesOut(BaseModel):
